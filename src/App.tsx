@@ -102,6 +102,16 @@ const groups: GoalGroup[] = [
   { id: "sono", label: "Sono", description: "Descanso e recuperação", accent: "#f59e0b" },
 ];
 
+// Cidades usadas para demonstrar a recomendação por localização sem depender
+// de o navegador conceder permissão de GPS ao vivo durante a apresentação.
+const demoLocations = [
+  { id: "salvador", label: "Salvador, BA", lat: -12.9777, lng: -38.5016 },
+  { id: "recife", label: "Recife, PE", lat: -8.0476, lng: -34.877 },
+  { id: "sao-paulo", label: "São Paulo, SP", lat: -23.5505, lng: -46.6333 },
+  { id: "rio-de-janeiro", label: "Rio de Janeiro, RJ", lat: -22.9068, lng: -43.1729 },
+  { id: "fortaleza", label: "Fortaleza, CE", lat: -3.7319, lng: -38.5267 },
+];
+
 const feedPosts: FeedPost[] = [
   {
     id: 1,
@@ -145,7 +155,18 @@ const feedPosts: FeedPost[] = [
   },
 ];
 
-const initialExpert: Expert = experts[0]!;
+const initialExpert: Expert = experts[0] ?? experts[1] ?? experts[2];
+
+// Gera uma distância "simulada" mas estável (o mesmo grupo sempre calcula a
+// mesma distância enquanto a localização do usuário não mudar).
+function simulatedDistanceKm(seed: string, lat: number, lng: number) {
+  const base = `${seed}-${lat.toFixed(2)}-${lng.toFixed(2)}`;
+  let hash = 0;
+  for (let i = 0; i < base.length; i++) {
+    hash = (hash * 31 + base.charCodeAt(i)) >>> 0;
+  }
+  return Number((0.4 + (hash % 940) / 100).toFixed(1));
+}
 
 export function App() {
   const [activeScreen, setActiveScreen] = useState<Screen>("home");
@@ -183,6 +204,34 @@ export function App() {
   // Mensagens (carregadas da API)
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeConversationId, setActiveConversationId] = useState<number>(0);
+
+  // Recomendação por localização (demonstração controlável)
+  const [selectedLocationId, setSelectedLocationId] = useState(demoLocations[0].id);
+  const [useRealLocation, setUseRealLocation] = useState(false);
+  const [realLocation, setRealLocation] = useState<{ lat: number; lng: number } | null>(null);
+  const [locationStatus, setLocationStatus] = useState<"idle" | "loading" | "granted" | "denied">("idle");
+
+  const handleUseRealLocation = () => {
+    if (!navigator.geolocation) {
+      setLocationStatus("denied");
+      return;
+    }
+    setLocationStatus("loading");
+    navigator.geolocation.getCurrentPosition(
+      position => {
+        setRealLocation({ lat: position.coords.latitude, lng: position.coords.longitude });
+        setUseRealLocation(true);
+        setLocationStatus("granted");
+      },
+      () => setLocationStatus("denied"),
+      { timeout: 8000 },
+    );
+  };
+
+  const effectiveLocation =
+    useRealLocation && realLocation
+      ? realLocation
+      : (demoLocations.find(location => location.id === selectedLocationId) ?? demoLocations[0]);
 
   useEffect(() => {
     if (!currentUser) return;
@@ -324,6 +373,13 @@ export function App() {
       })
       .slice(0, 3);
   }, [communityGroups]);
+
+  const nearbyGroups = useMemo(() => {
+    return communityGroups
+      .map(group => ({ group, distance: simulatedDistanceKm(group.id, effectiveLocation.lat, effectiveLocation.lng) }))
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, 5);
+  }, [communityGroups, effectiveLocation]);
 
   const handleBooking = (expert: Expert) => {
     setSelectedExpert(expert);
@@ -484,6 +540,52 @@ export function App() {
                   ))}
                 </ul>
               )}
+            </div>
+            <div className="insight-card">
+              <p className="eyebrow">📍 Perto de você</p>
+              <h3>Grupos recomendados pela sua localização</h3>
+
+              <label className="location-picker">
+                <span>Localização</span>
+                <select
+                  value={useRealLocation ? "real" : selectedLocationId}
+                  onChange={event => {
+                    if (event.target.value === "real") {
+                      handleUseRealLocation();
+                    } else {
+                      setUseRealLocation(false);
+                      setSelectedLocationId(event.target.value);
+                    }
+                  }}
+                >
+                  {demoLocations.map(location => (
+                    <option key={location.id} value={location.id}>
+                      {location.label}
+                    </option>
+                  ))}
+                  <option value="real">Usar minha localização atual</option>
+                </select>
+              </label>
+
+              {locationStatus === "loading" && <p className="location-status">Localizando você...</p>}
+              {locationStatus === "denied" && (
+                <p className="location-status">
+                  Não foi possível acessar sua localização, mostrando resultados para{" "}
+                  {demoLocations.find(location => location.id === selectedLocationId)?.label}.
+                </p>
+              )}
+
+              <ul className="nearby-group-list">
+                {nearbyGroups.map(({ group, distance }) => (
+                  <li key={group.id} className="nearby-group-item">
+                    <span className="nearby-pin" style={{ backgroundColor: group.accent }} />
+                    <div>
+                      <strong>{group.name}</strong>
+                      <span className="nearby-distance">{distance} km de você</span>
+                    </div>
+                  </li>
+                ))}
+              </ul>
             </div>
           </aside>
         </main>
