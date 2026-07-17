@@ -1,7 +1,25 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useState, type FormEvent } from "react";
 import "./index.css";
+import type { CommunityGroup, Conversation, FeedPost as CommunityFeedPost } from "./types";
+import { categories, professionals } from "./data";
+import {
+  addGroupPostRequest,
+  createGroupRequest,
+  fetchChallengeDays,
+  fetchConversations,
+  fetchGroupPosts,
+  fetchGroups,
+  sendConversationMessageRequest,
+  toggleChallengeDayRequest,
+  toggleGroupJoinRequest,
+} from "./api";
+import { GroupsScreen } from "./GroupsScreen";
+import { GroupDetailModal } from "./GroupDetailModal";
+import { GroupCreateModal } from "./GroupCreateModal";
+import { MessagesScreen } from "./MessagesScreen";
+import { AuthGate, type CurrentUser } from "./AuthGate";
 
-type Screen = "home" | "specialists" | "booking";
+type Screen = "home" | "specialists" | "booking" | "groups" | "messages";
 
 type Expert = {
   id: number;
@@ -127,7 +145,7 @@ const feedPosts: FeedPost[] = [
   },
 ];
 
-const initialExpert: Expert = experts[0] ?? experts[1] ?? experts[2];
+const initialExpert: Expert = experts[0]!;
 
 export function App() {
   const [activeScreen, setActiveScreen] = useState<Screen>("home");
@@ -140,6 +158,172 @@ export function App() {
     reason: "",
     preference: "Online",
   });
+
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(() => {
+    if (typeof window === "undefined") return null;
+    const stored = window.localStorage.getItem("psyconect_user");
+    return stored ? (JSON.parse(stored) as CurrentUser) : null;
+  });
+
+  const handleLogin = (user: CurrentUser) => {
+    window.localStorage.setItem("psyconect_user", JSON.stringify(user));
+    setCurrentUser(user);
+  };
+
+  // Comunidade / grupos (carregados da API)
+  const [communityGroups, setCommunityGroups] = useState<CommunityGroup[]>([]);
+  const [postsByGroup, setPostsByGroup] = useState<Record<string, CommunityFeedPost[]>>({});
+  const [completedDaysByGroup, setCompletedDaysByGroup] = useState<Record<string, number[]>>({});
+  const [activeCategory, setActiveCategory] = useState("all");
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [isCreateGroupOpen, setIsCreateGroupOpen] = useState(false);
+  const [isLoadingGroups, setIsLoadingGroups] = useState(true);
+  const [groupsError, setGroupsError] = useState("");
+
+  // Mensagens (carregadas da API)
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<number>(0);
+
+  useEffect(() => {
+    if (!currentUser) return;
+
+    fetchGroups()
+      .then(groups => {
+        setCommunityGroups(groups);
+        setIsLoadingGroups(false);
+      })
+      .catch(error => {
+        setGroupsError(String(error.message ?? error));
+        setIsLoadingGroups(false);
+      });
+
+    fetchConversations()
+      .then(loaded => {
+        setConversations(loaded);
+        setActiveConversationId(loaded[0]?.id ?? 0);
+      })
+      .catch(() => {
+        /* mensagens ficam vazias se a API falhar */
+      });
+  }, [currentUser]);
+
+  const handleToggleGroupJoin = async (groupId: string) => {
+    setCommunityGroups(current =>
+      current.map(group =>
+        group.id === groupId
+          ? { ...group, joined: !group.joined, members: group.joined ? group.members - 1 : group.members + 1 }
+          : group,
+      ),
+    );
+    try {
+      await toggleGroupJoinRequest(groupId);
+    } catch (error) {
+      // reverte se a API falhar
+      setCommunityGroups(current =>
+        current.map(group =>
+          group.id === groupId
+            ? { ...group, joined: !group.joined, members: group.joined ? group.members - 1 : group.members + 1 }
+            : group,
+        ),
+      );
+    }
+  };
+
+  const handleOpenGroupDetail = async (groupId: string) => {
+    setSelectedGroupId(groupId);
+    if (!postsByGroup[groupId]) {
+      fetchGroupPosts(groupId)
+        .then(posts => setPostsByGroup(current => ({ ...current, [groupId]: posts })))
+        .catch(() => setPostsByGroup(current => ({ ...current, [groupId]: [] })));
+    }
+    if (!completedDaysByGroup[groupId]) {
+      fetchChallengeDays(groupId)
+        .then(days => setCompletedDaysByGroup(current => ({ ...current, [groupId]: days })))
+        .catch(() => {});
+    }
+  };
+
+  const handleToggleChallengeDay = async (groupId: string, day: number) => {
+    setCompletedDaysByGroup(current => {
+      const done = current[groupId] ?? [];
+      const nextDone = done.includes(day) ? done.filter(existing => existing !== day) : [...done, day].sort((a, b) => a - b);
+      return { ...current, [groupId]: nextDone };
+    });
+    try {
+      const days = await toggleChallengeDayRequest(groupId, day);
+      setCompletedDaysByGroup(current => ({ ...current, [groupId]: days }));
+    } catch (error) {
+      // mantém o estado otimista se a API falhar
+    }
+  };
+
+  const handleAddGroupPost = async (groupId: string, body: string) => {
+    const optimisticPost: CommunityFeedPost = {
+      id: `temp-${Date.now()}`,
+      author: currentUser?.name ?? "Você",
+      handle: "@voce",
+      group: groupId,
+      body,
+      time: "agora",
+      likes: 0,
+      comments: 0,
+    };
+    setPostsByGroup(current => ({ ...current, [groupId]: [optimisticPost, ...(current[groupId] ?? [])] }));
+    try {
+      const posts = await addGroupPostRequest(groupId, body);
+      setPostsByGroup(current => ({ ...current, [groupId]: posts }));
+    } catch (error) {
+      // mantém o post otimista se a API falhar
+    }
+  };
+
+  const handleCreateGroup = async (group: CommunityGroup) => {
+    setCommunityGroups(current => [group, ...current]);
+    setPostsByGroup(current => ({ ...current, [group.id]: [] }));
+    setIsCreateGroupOpen(false);
+    try {
+      const groups = await createGroupRequest(group);
+      setCommunityGroups(groups);
+    } catch (error) {
+      // mantém o grupo otimista se a API falhar
+    }
+  };
+
+  const handleSendConversationMessage = async (conversationId: number, text: string) => {
+    setConversations(current =>
+      current.map(conversation =>
+        conversation.id === conversationId
+          ? {
+              ...conversation,
+              messages: [
+                ...conversation.messages,
+                { id: conversation.messages.length + 1, sender: "me", text, time: "agora" },
+              ],
+            }
+          : conversation,
+      ),
+    );
+    try {
+      const updated = await sendConversationMessageRequest(conversationId, text);
+      setConversations(current => current.map(conversation => (conversation.id === conversationId ? updated : conversation)));
+    } catch (error) {
+      // mantém a mensagem otimista se a API falhar
+    }
+  };
+
+  const selectedGroup = communityGroups.find(group => group.id === selectedGroupId);
+
+  const suggestedGroups = useMemo(() => {
+    const joinedThemes = new Set(communityGroups.filter(group => group.joined).map(group => group.theme));
+    return communityGroups
+      .filter(group => !group.joined)
+      .sort((a, b) => {
+        const aMatches = joinedThemes.has(a.theme) ? 1 : 0;
+        const bMatches = joinedThemes.has(b.theme) ? 1 : 0;
+        return bMatches - aMatches || b.members - a.members;
+      })
+      .slice(0, 3);
+  }, [communityGroups]);
 
   const handleBooking = (expert: Expert) => {
     setSelectedExpert(expert);
@@ -156,6 +340,16 @@ export function App() {
     if (activeGroup === "all") return feedPosts;
     return feedPosts.filter(post => post.group === activeGroup);
   }, [activeGroup]);
+
+  if (!currentUser) {
+    return <AuthGate onLogin={handleLogin} />;
+  }
+
+  const handleLogout = () => {
+    window.localStorage.removeItem("psyconect_user");
+    setCurrentUser(null);
+    setActiveScreen("home");
+  };
 
   return (
     <div className="app-shell">
@@ -174,7 +368,19 @@ export function App() {
           <button type="button" className={activeScreen === "booking" ? "nav-link active" : "nav-link"} onClick={() => setActiveScreen("booking")}>
             Agendamento
           </button>
+          <button type="button" className={activeScreen === "groups" ? "nav-link active" : "nav-link"} onClick={() => setActiveScreen("groups")}>
+            Grupos
+          </button>
+          <button type="button" className={activeScreen === "messages" ? "nav-link active" : "nav-link"} onClick={() => setActiveScreen("messages")}>
+            Mensagens
+          </button>
         </nav>
+        <div className="topbar-user">
+          <span className="topbar-greeting">Olá, {currentUser.name.split(" ")[0]}</span>
+          <button type="button" className="secondary-btn" onClick={handleLogout}>
+            Sair
+          </button>
+        </div>
       </header>
 
       {activeScreen === "home" && (
@@ -248,6 +454,36 @@ export function App() {
                 <li>Autoconhecimento • 1.8k conversas</li>
                 <li>Relacionamentos • 1.2k conversas</li>
               </ul>
+            </div>
+            <div className="insight-card">
+              <p className="eyebrow">Sugeridos pra você</p>
+              <h3>Baseado nos grupos que você participa</h3>
+              {suggestedGroups.length === 0 ? (
+                <p>Participe de um grupo em "Grupos" para receber sugestões personalizadas.</p>
+              ) : (
+                <ul className="suggested-group-list">
+                  {suggestedGroups.map(group => (
+                    <li key={group.id}>
+                      <button
+                        type="button"
+                        className="suggested-group-item"
+                        onClick={() => {
+                          setActiveScreen("groups");
+                          handleOpenGroupDetail(group.id);
+                        }}
+                      >
+                        <span className="chip-dot" style={{ backgroundColor: group.accent }} />
+                        <span>
+                          <strong>{group.name}</strong>
+                          <span className="suggested-group-meta">
+                            {categories.find(category => category.id === group.theme)?.label} · {group.members.toLocaleString("pt-BR")} participantes
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
           </aside>
         </main>
@@ -380,6 +616,63 @@ export function App() {
             )}
           </section>
         </main>
+      )}
+
+      {activeScreen === "groups" && isLoadingGroups && (
+        <main className="screen">
+          <p className="empty-state">Carregando grupos...</p>
+        </main>
+      )}
+
+      {activeScreen === "groups" && !isLoadingGroups && groupsError && (
+        <main className="screen">
+          <p className="empty-state">Não foi possível carregar os grupos agora ({groupsError}).</p>
+        </main>
+      )}
+
+      {activeScreen === "groups" && !isLoadingGroups && !groupsError && (
+        <GroupsScreen
+          groups={communityGroups}
+          categories={categories}
+          professionals={professionals}
+          activeCategory={activeCategory}
+          onSelectCategory={setActiveCategory}
+          onToggleJoin={handleToggleGroupJoin}
+          onOpenDetail={handleOpenGroupDetail}
+          onOpenCreate={() => setIsCreateGroupOpen(true)}
+        />
+      )}
+
+      {activeScreen === "messages" && (
+        <MessagesScreen
+          conversations={conversations}
+          activeConversationId={activeConversationId}
+          onSelectConversation={setActiveConversationId}
+          onSendMessage={handleSendConversationMessage}
+        />
+      )}
+
+      {selectedGroup && (
+        <GroupDetailModal
+          group={selectedGroup}
+          admin={professionals.find(professional => professional.id === selectedGroup.adminId)}
+          category={categories.find(category => category.id === selectedGroup.theme)}
+          posts={postsByGroup[selectedGroup.id] ?? []}
+          completedDays={completedDaysByGroup[selectedGroup.id] ?? []}
+          onToggleDay={handleToggleChallengeDay}
+          onToggleJoin={handleToggleGroupJoin}
+          onAddPost={handleAddGroupPost}
+          onClose={() => setSelectedGroupId(null)}
+        />
+      )}
+
+      {isCreateGroupOpen && (
+        <GroupCreateModal
+          categories={categories}
+          professionals={professionals}
+          onCreate={handleCreateGroup}
+          onClose={() => setIsCreateGroupOpen(false)}
+        />
       )}
     </div>
   );

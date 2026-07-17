@@ -1,4 +1,4 @@
-import type { Category, CommunityGroup, Professional } from "./types";
+import type { Category, CommunityGroup, Professional } from "./types.ts";
 import { GroupCard } from "./GroupCard.tsx";
 
 type GroupsScreenProps = {
